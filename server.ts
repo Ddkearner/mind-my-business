@@ -8,6 +8,7 @@ import {
 } from './server/atlas.ts';
 import {
   buildAndVerifyChanni,
+  filterSectorBatch,
   filterSingleSector,
   getMistralConfigStatus,
   runExitGateCheck,
@@ -320,6 +321,51 @@ async function startServer() {
 
       const result = await filterSingleSector(language, sector, channi);
       res.json({ result });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  app.post('/api/step2/filter-sectors', async (req: Request, res: Response) => {
+    try {
+      const language = parseLanguage(req.body?.language);
+      const rawIndices: unknown[] = Array.isArray(req.body?.sectorIndices)
+        ? req.body.sectorIndices
+        : [];
+      const sectorIndices: number[] = Array.from(
+        new Set<number>(
+          rawIndices
+            .map((v) => Number(v))
+            .filter(
+              (n): n is number => Number.isInteger(n) && n >= 1 && n <= 160
+            )
+        )
+      ).slice(0, 5);
+
+      if (sectorIndices.length === 0) {
+        res
+          .status(400)
+          .json({ error: 'At least one valid sectorIndex (1-160) is required.' });
+        return;
+      }
+
+      const channi = sanitizeChanni(req.body?.channi);
+      if (!channi) {
+        res.status(400).json({ error: 'Verified Channi profile is required.' });
+        return;
+      }
+
+      const sectors = sectorIndices
+        .map((idx) => getAtlasSectorByIndex(idx))
+        .filter((s): s is NonNullable<typeof s> => s !== null);
+
+      if (sectors.length === 0) {
+        res.status(404).json({ error: 'Requested sectors were not found.' });
+        return;
+      }
+
+      const results = await filterSectorBatch(language, sectors, channi);
+      res.json({ results });
     } catch (err) {
       sendApiError(res, err);
     }

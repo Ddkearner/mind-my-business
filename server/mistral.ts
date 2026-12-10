@@ -77,17 +77,17 @@ export const MISTRAL_REASONING_MODELS = [
 ];
 
 export const MISTRAL_FAST_MODELS = [
+  'ministral-8b-latest',
   'mistral-small-latest',
   'ministral-14b-latest',
-  'ministral-8b-latest',
   'mistral-medium-latest',
 ];
 
 const GEMINI_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-3.5-flash-lite',
   'gemini-3.5-flash',
   'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-flash',
   'gemini-3.1-flash-lite',
 ];
 const geminiModelCooldowns = new Map<string, number>();
@@ -227,6 +227,7 @@ async function callGeminiFallbackJson<T>(options: {
   systemPrompt: string;
   userPrompt: string;
   fast?: boolean;
+  deadlineTs: number;
 }): Promise<T> {
   const ai = getGeminiClient();
   if (!ai) {
@@ -239,65 +240,83 @@ async function callGeminiFallbackJson<T>(options: {
     ...GEMINI_FALLBACK_MODELS.filter((m) => (geminiModelCooldowns.get(m) ?? 0) <= now),
     ...GEMINI_FALLBACK_MODELS.filter((m) => (geminiModelCooldowns.get(m) ?? 0) > now),
   ];
-  const timeoutMs = options.fast ? 20_000 : 30_000;
 
   for (const model of orderedModels) {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const remainingMs = options.deadlineTs - Date.now();
+    if (remainingMs < 3000) {
+      break;
+    }
 
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: options.userPrompt,
-          config: {
-            systemInstruction: options.systemPrompt,
-            responseMimeType: 'application/json',
-            abortSignal: controller.signal,
-          },
-        });
+    const perCallTimeoutMs = Math.min(
+      options.fast ? 18_000 : 21_000,
+      remainingMs - 300
+    );
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.max(3000, perCallTimeoutMs)
+    );
 
-        const text = response.text;
-        if (!text || typeof text !== 'string') {
-          lastError = new Error('Fallback AI returned an empty response.');
-          continue;
-        }
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: options.userPrompt,
+        config: {
+          systemInstruction: options.systemPrompt,
+          responseMimeType: 'application/json',
+          ...(options.fast ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          abortSignal: controller.signal,
+        },
+      });
 
-        return parseJsonObject<T>(text);
-      } catch (err) {
-        const isAbort =
-          err instanceof Error &&
-          (err.name === 'AbortError' || /aborted|timeout/i.test(err.message));
-        if (isAbort) {
-          geminiModelCooldowns.set(model, Date.now() + 5 * 60 * 1000);
-          lastError = new Error(`Fallback model ${model} timed out.`);
-          break;
-        }
-        lastError =
-          err instanceof Error ? err : new Error('Fallback AI call failed.');
-        if (/429|RESOURCE_EXHAUSTED|quota/i.test(lastError.message)) {
-          geminiModelCooldowns.set(model, Date.now() + 15 * 60 * 1000);
-          lastError = new Error(
-            'Daily AI rate limit was reached on the current model. Add your working Mistral keys in Settings → Secrets (MISTRAL_API_KEYS) or click Retry to continue.'
-          );
-          (lastError as Error & { statusCode?: number }).statusCode = 429;
-          break;
-        }
-        if (/503|unavailable|high demand/i.test(lastError.message)) {
-          geminiModelCooldowns.set(model, Date.now() + 60_000);
-          lastError = new Error(
-            'AI service is momentarily busy. Click Retry to continue right where you left off.'
-          );
-          (lastError as Error & { statusCode?: number }).statusCode = 503;
-          break;
-        }
-        await sleep(400 * (attempt + 1));
-      } finally {
-        clearTimeout(timer);
+      const text = response.text;
+      if (!text || typeof text !== 'string') {
+        lastError = new Error('Fallback AI returned an empty response.');
+        continue;
       }
+
+      return parseJsonObject<T>(text);
+    } catch (err) {
+      const isAbort =
+        err instanceof Error &&
+        (err.name === 'AbortError' || /aborted|timeout/i.test(err.message));
+      if (isAbort) {
+        geminiModelCooldowns.set(model, Date.now() + 45_000);
+        lastError = new Error(`Fallback model ${model} timed out.`);
+        (lastError as Error & { statusCode?: number }).statusCode = 503;
+        continue;
+      }
+      lastError =
+        err instanceof Error ? err : new Error('Fallback AI call failed.');
+      if (/404|NOT_FOUND|no longer available/i.test(lastError.message)) {
+        geminiModelCooldowns.set(model, Date.now() + 60 * 60 * 1000);
+        continue;
+      }
+      if (/429|RESOURCE_EXHAUSTED|quota/i.test(lastError.message)) {
+        geminiModelCooldowns.set(model, Date.now() + 15 * 60 * 1000);
+        lastError = new Error(
+          'AI rate limit reached on the current model. Retrying automatically with another model.'
+        );
+        (lastError as Error & { statusCode?: number }).statusCode = 429;
+        continue;
+      }
+      if (/503|unavailable|high demand/i.test(lastError.message)) {
+        geminiModelCooldowns.set(model, Date.now() + 45_000);
+        lastError = new Error(
+          'AI service is momentarily busy. Retrying automatically.'
+        );
+        (lastError as Error & { statusCode?: number }).statusCode = 503;
+        continue;
+      }
+      await sleep(250);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
+  if (!(lastError as Error & { statusCode?: number }).statusCode) {
+    (lastError as Error & { statusCode?: number }).statusCode = 503;
+  }
   throw lastError;
 }
 
@@ -314,21 +333,26 @@ export async function callAiJson<T>(options: {
 
   if (pool.length === 0 && !hasGemini) {
     const err = new Error(
-      'AI keys are not configured on the server. Add MISTRAL_API_KEYS in AI Studio Settings → Secrets.'
+      'AI keys are not configured on the server. Add MISTRAL_API_KEYS or GEMINI_API_KEY in .env.'
     );
     (err as Error & { statusCode?: number }).statusCode = 503;
     throw err;
   }
 
+  // Hard overall request ceiling safely below the 30s gateway proxy timeout so we NEVER trigger an HTML 504
+  const overallDeadline = Date.now() + (options.fast ? 24_000 : 26_000);
   let lastMistralError: Error | null = null;
 
   // Phase 1: Try rotating across all healthy Mistral keys × live-verified Mistral models
   if (pool.length > 0) {
-    const maxAttempts = Math.min(Math.max(pool.length * 2, 4), 10);
-    const mistralDeadline = Date.now() + 16_000;
+    const maxAttempts = Math.min(Math.max(pool.length * 2, 4), 8);
+    const mistralDeadline = hasGemini
+      ? Math.min(overallDeadline - 9_500, Date.now() + (options.fast ? 10_500 : 13_000))
+      : overallDeadline - 1_000;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (Date.now() >= mistralDeadline && hasGemini) {
+      const remainingMistralMs = mistralDeadline - Date.now();
+      if (remainingMistralMs < 2000) {
         lastMistralError = new Error('Mistral response budget reached; switching to fallback.');
         break;
       }
@@ -344,7 +368,6 @@ export async function callAiJson<T>(options: {
 
       let selection = pickKeyAndModel(pool, options.models);
       if (!selection) {
-        // Every (key, model) pair is briefly cooling down — wait briefly once or fall back
         const healthySlots = pool.filter((s) => s.rejectedUntil <= now);
         const soonest = Math.min(
           ...healthySlots.flatMap((s) =>
@@ -352,20 +375,22 @@ export async function callAiJson<T>(options: {
           )
         );
         const waitMs = soonest - Date.now();
-        if (hasGemini && waitMs > 2000) {
+        if (hasGemini && waitMs > 1200) {
           lastMistralError = new Error('All Mistral keys temporarily rate-limited.');
           break;
         }
-        await sleep(Math.min(Math.max(waitMs, 500), 3000));
+        const safeWait = Math.min(Math.max(waitMs, 350), Math.max(350, remainingMistralMs - 2500));
+        await sleep(safeWait);
         selection = pickKeyAndModel(pool, options.models);
         if (!selection) break;
       }
 
       const { slot, model } = selection;
+      const callTimeoutMs = Math.min(options.fast ? 8_500 : 12_000, Math.max(2500, mistralDeadline - Date.now()));
 
       try {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 12_000);
+        const timeout = setTimeout(() => controller.abort(), callTimeoutMs);
 
         const response = await fetch(MISTRAL_CHAT_URL, {
           method: 'POST',
@@ -387,10 +412,11 @@ export async function callAiJson<T>(options: {
         }).finally(() => clearTimeout(timeout));
 
         if (response.status === 429) {
-          slot.modelCooldowns.set(model, Date.now() + 12_000);
+          slot.modelCooldowns.set(model, Date.now() + 8_000);
           lastMistralError = new Error(
             `Mistral rate limit on ${model}; rotating.`
           );
+          (lastMistralError as Error & { statusCode?: number }).statusCode = 429;
           continue;
         }
 
@@ -411,10 +437,11 @@ export async function callAiJson<T>(options: {
         }
 
         if (!response.ok) {
-          slot.modelCooldowns.set(model, Date.now() + 5000);
+          slot.modelCooldowns.set(model, Date.now() + 4000);
           lastMistralError = new Error(
             `Mistral upstream error (${response.status}).`
           );
+          (lastMistralError as Error & { statusCode?: number }).statusCode = 503;
           continue;
         }
 
@@ -430,27 +457,34 @@ export async function callAiJson<T>(options: {
         return parseJsonObject<T>(content);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
-          slot.modelCooldowns.set(model, Date.now() + 5000);
+          slot.modelCooldowns.set(model, Date.now() + 4000);
           lastMistralError = new Error('Mistral request timed out; rotating.');
+          (lastMistralError as Error & { statusCode?: number }).statusCode = 503;
           continue;
         }
         lastMistralError =
           err instanceof Error ? err : new Error('Mistral call failed.');
-        await sleep(300);
+        (lastMistralError as Error & { statusCode?: number }).statusCode = 503;
+        await sleep(200);
       }
     }
   }
 
-  // Phase 2: Automatic server-side Gemini fallback so Step 2 never fails
+  // Phase 2: Automatic server-side Gemini fallback within remaining wall-clock budget
   if (hasGemini) {
     return callGeminiFallbackJson<T>({
       systemPrompt: options.systemPrompt,
       userPrompt: options.userPrompt,
       fast: options.fast,
+      deadlineTs: overallDeadline,
     });
   }
 
-  throw lastMistralError ?? new Error('All AI providers failed.');
+  const finalErr = lastMistralError ?? new Error('All AI providers are temporarily busy.');
+  if (!(finalErr as Error & { statusCode?: number }).statusCode) {
+    (finalErr as Error & { statusCode?: number }).statusCode = 503;
+  }
+  throw finalErr;
 }
 
 export function languageInstruction(language: SupportedLanguage): string {
@@ -659,6 +693,152 @@ Filter Sector #${sector.index} neutrally against the Hard Gates now.`;
       : [],
     survivingPonds: status === 'passed' ? ponds : [],
   };
+}
+
+export async function filterSectorBatch(
+  language: SupportedLanguage,
+  sectors: AtlasSector[],
+  channi: ChanniProfile
+): Promise<SectorFilterResult[]> {
+  if (sectors.length === 0) return [];
+  if (sectors.length === 1) {
+    return [await filterSingleSector(language, sectors[0], channi)];
+  }
+
+  const compactChanni = {
+    gates: channi.gates.map((g) => ({
+      name: g.name,
+      hardLimit: g.hardLimit,
+      allowedScope: g.allowedScope,
+    })),
+    hardConstraints: channi.hardConstraints,
+    softConstraintsNotBlocking: channi.softConstraintsFlagged,
+    activeReachPipes: channi.activeReachPipes,
+  };
+
+  const systemPrompt = `You are the neutral Step 2B & 2C Sector Filter for "Mind My Business".
+Inspect EVERY listed sector independently against Player 1's verified Hard Gates ONLY.
+
+RULES:
+1. STRICT NEUTRALITY: Judge ONLY against Player 1's Hard Gates. Never eliminate for Soft Constraints or bias.
+2. GRANULAR CHECK: Keep specific accessible sub-classes even if heavy sub-classes in the same sector fail. Eliminate the sector only if NO sub-class passes.
+3. ZERO SOLUTION POLLUTION: For surviving ponds, give ONLY 4 neutral facts (arena = exact Player 2 people/businesses from THAT sector, reachPipe = real route from activeReachPipes, walletHolder = who holds budget, terrainGroup = 2-4 word neutral grouping). Max 3 distinct ponds per sector.
+4. Return ONE entry in "results" for EVERY sectorIndex provided — never skip any sector.
+5. ${languageInstruction(language)}
+
+Return strictly valid JSON:
+{
+  "results": [
+    {
+      "sectorIndex": 1,
+      "status": "passed" | "eliminated",
+      "eliminationReason": "Short factual reason",
+      "failedGates": ["gate names collided with"],
+      "eliminatedSubClasses": ["sub-classes removed"],
+      "survivingPonds": [
+        {
+          "arena": "Exact Player 2 Arena (no solution/pain words)",
+          "reachPipe": "Concrete active reach route",
+          "walletHolder": "Budget decision-maker",
+          "terrainGroup": "2-4 word neutral grouping"
+        }
+      ]
+    }
+  ]
+}`;
+
+  const sectorsBlock = sectors
+    .map((s) => `=== SECTOR #${s.index} (${s.title}) ===\n${s.rawText}`)
+    .join('\n\n');
+
+  const userPrompt = `PLAYER 1 HARD GATES:\n${JSON.stringify(compactChanni)}\n\nSECTORS TO FILTER (${sectors.map((s) => `#${s.index}`).join(', ')}):\n\n${sectorsBlock}`;
+
+  const raw = await callAiJson<{
+    results?: Array<{
+      sectorIndex?: number;
+      status?: string;
+      eliminationReason?: string;
+      failedGates?: string[];
+      eliminatedSubClasses?: string[];
+      survivingPonds?: Array<{
+        arena?: string;
+        reachPipe?: string;
+        walletHolder?: string;
+        terrainGroup?: string;
+      }>;
+    }>;
+  }>({
+    models: MISTRAL_FAST_MODELS,
+    systemPrompt,
+    userPrompt,
+    temperature: 0.05,
+    maxTokens: 2400,
+    fast: true,
+  });
+
+  const sectorByIdx = new Map(sectors.map((s) => [s.index, s]));
+  const normalized: SectorFilterResult[] = [];
+  const seen = new Set<number>();
+
+  if (Array.isArray(raw.results)) {
+    for (const item of raw.results) {
+      if (!item || typeof item !== 'object') continue;
+      const idx = Number(item.sectorIndex);
+      const sector = sectorByIdx.get(idx);
+      if (!sector || seen.has(idx)) continue;
+      seen.add(idx);
+
+      const ponds: SurvivingPond[] = Array.isArray(item.survivingPonds)
+        ? item.survivingPonds
+            .filter(
+              (p) =>
+                p &&
+                typeof p.arena === 'string' &&
+                p.arena.trim().length > 0
+            )
+            .slice(0, 4)
+            .map((p, pIdx) => ({
+              id: `s${sector.index}-p${pIdx + 1}`,
+              sectorIndex: sector.index,
+              sectorTitle: sector.title,
+              arena: (p.arena ?? '').trim(),
+              reachPipe: (p.reachPipe ?? '').trim(),
+              walletHolder: (p.walletHolder ?? '').trim(),
+              terrainGroup: (p.terrainGroup ?? 'General Arena').trim(),
+            }))
+        : [];
+
+      const status: 'passed' | 'eliminated' =
+        ponds.length > 0 && item.status !== 'eliminated'
+          ? 'passed'
+          : 'eliminated';
+
+      normalized.push({
+        sectorIndex: sector.index,
+        sectorTitle: sector.title,
+        status,
+        eliminationReason:
+          typeof item.eliminationReason === 'string'
+            ? item.eliminationReason.trim()
+            : status === 'eliminated'
+              ? 'Collides with verified hard boundary.'
+              : '',
+        failedGates: Array.isArray(item.failedGates)
+          ? item.failedGates.filter(
+              (g): g is string => typeof g === 'string' && g.trim().length > 0
+            )
+          : [],
+        eliminatedSubClasses: Array.isArray(item.eliminatedSubClasses)
+          ? item.eliminatedSubClasses.filter(
+              (g): g is string => typeof g === 'string' && g.trim().length > 0
+            )
+          : [],
+        survivingPonds: status === 'passed' ? ponds : [],
+      });
+    }
+  }
+
+  return normalized;
 }
 
 export async function runExitGateCheck(

@@ -129,6 +129,53 @@
   animation: mmb-ripple 1.25s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
+@keyframes mmb-water-wave-a {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-100px);
+  }
+}
+
+@keyframes mmb-water-wave-b {
+  0% {
+    transform: translateX(-100px);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+@keyframes mmb-water-bubble {
+  0% {
+    transform: translateY(0) scale(0.7);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.72;
+  }
+  85% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translateY(-22px) scale(1.1);
+    opacity: 0;
+  }
+}
+
+.mmb-water-wave-a {
+  animation: mmb-water-wave-a 3.4s linear infinite;
+}
+
+.mmb-water-wave-b {
+  animation: mmb-water-wave-b 4.8s linear infinite;
+}
+
+.mmb-water-bubble {
+  animation: mmb-water-bubble 1.6s ease-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mmb-shimmer-text {
     animation: none;
@@ -138,7 +185,10 @@
   .mmb-tap-shimmer-overlay,
   .mmb-water-stream,
   .mmb-bucket-shimmer,
-  .mmb-rim-ripple {
+  .mmb-rim-ripple,
+  .mmb-water-wave-a,
+  .mmb-water-wave-b,
+  .mmb-water-bubble {
     animation: none;
   }
 }

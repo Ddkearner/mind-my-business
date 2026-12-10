@@ -160,16 +160,33 @@ function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
 async function fetchJsonWithRetry<T>(
   url: string,
   init: RequestInit,
-  signal: AbortSignal
+  signal: AbortSignal,
+  options?: { maxAttempts?: number; timeoutMs?: number }
 ): Promise<T> {
-  const maxAttempts = 4;
+  const maxAttempts = options?.maxAttempts ?? 6;
+  const timeoutMs = options?.timeoutMs ?? 24_000;
   let lastError: Error = new Error(
     'Temporary connection hiccup with the server. Click Retry to continue right where you left off.'
   );
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const attemptController = new AbortController();
+    const onParentAbort = () => attemptController.abort();
+    signal.addEventListener('abort', onParentAbort, { once: true });
+    const timeoutId = window.setTimeout(
+      () => attemptController.abort(),
+      timeoutMs
+    );
+
     try {
-      const response = await fetch(url, { ...init, signal });
+      const response = await fetch(url, {
+        ...init,
+        signal: attemptController.signal,
+      });
       const rawText = await response.text();
       const trimmed = rawText.trim();
       const contentType = response.headers.get('content-type') ?? '';
@@ -183,7 +200,7 @@ async function fetchJsonWithRetry<T>(
           'The server briefly restarted or timed out. Click Retry to continue right where you left off.'
         );
         if (attempt < maxAttempts - 1) {
-          await waitMs(1200 * (attempt + 1), signal);
+          await waitMs(800 + attempt * 900 + Math.random() * 350, signal);
           continue;
         }
         throw lastError;
@@ -197,7 +214,7 @@ async function fetchJsonWithRetry<T>(
           'Received an incomplete response from the server. Click Retry to continue.'
         );
         if (attempt < maxAttempts - 1) {
-          await waitMs(1200 * (attempt + 1), signal);
+          await waitMs(800 + attempt * 900, signal);
           continue;
         }
         throw lastError;
@@ -205,7 +222,9 @@ async function fetchJsonWithRetry<T>(
 
       if (!response.ok) {
         const retryable =
+          response.status === 408 ||
           response.status === 429 ||
+          response.status === 500 ||
           response.status === 502 ||
           response.status === 503 ||
           response.status === 504 ||
@@ -213,7 +232,8 @@ async function fetchJsonWithRetry<T>(
         const msg = parsed?.error || `Server error (${response.status}).`;
         lastError = new Error(msg);
         if (retryable && attempt < maxAttempts - 1) {
-          await waitMs(1200 * (attempt + 1), signal);
+          const baseWait = response.status === 429 ? 1400 : 800;
+          await waitMs(baseWait + attempt * 950 + Math.random() * 400, signal);
           continue;
         }
         throw lastError;
@@ -221,18 +241,26 @@ async function fetchJsonWithRetry<T>(
 
       return parsed as T;
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw err;
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
       }
-      lastError =
-        err instanceof Error
+      const isAttemptTimeout =
+        err instanceof Error && err.name === 'AbortError';
+      lastError = isAttemptTimeout
+        ? new Error(
+            'A request took longer than expected. Click Retry to continue right where you left off.'
+          )
+        : err instanceof Error
           ? err
           : new Error('Temporary network error. Click Retry to continue.');
       if (attempt < maxAttempts - 1) {
-        await waitMs(1200 * (attempt + 1), signal);
+        await waitMs(750 + attempt * 900 + Math.random() * 350, signal);
         continue;
       }
       throw lastError;
+    } finally {
+      window.clearTimeout(timeoutId);
+      signal.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -411,73 +439,157 @@ export function StepTwoView({
           setChanni(workingChanni);
         }
 
-        // 3. Stage 2B & 2C — Scan sectors 1 by 1 in strict ascending order
+        // 3. Stage 2B & 2C — High-speed sliding-window worker pool (4 sectors per AI call, 3-4 parallel workers, automatic single-sector fallback)
         setPhase('scanning');
         const completedMap = new Map<number, SectorFilterResult>();
         for (const item of workingResults) {
           completedMap.set(item.sectorIndex, item);
         }
 
+        const commitResults = (items: SectorFilterResult[]) => {
+          if (items.length === 0 || runTokenRef.current !== token) return;
+          for (const item of items) {
+            completedMap.set(item.sectorIndex, item);
+          }
+          workingResults = Array.from(completedMap.values()).sort(
+            (a, b) => a.sectorIndex - b.sectorIndex
+          );
+          setSectorResults(workingResults);
+        };
+
         const pendingSectors = sectors.filter(
           (sector) => !completedMap.has(sector.index)
         );
 
-        // Strictly 1 sector per AI call so nothing is lost or truncated.
-        // Keep concurrency gentle (max 2) so proxy timeouts & rate limits never interrupt the run.
+        const batchSize = 4;
+        const chunks: AtlasSectorMeta[][] = [];
+        for (let i = 0; i < pendingSectors.length; i += batchSize) {
+          chunks.push(pendingSectors.slice(i, i + batchSize));
+        }
+
         const healthyMistral =
           atlasData.activeMistralKeyCount ?? atlasData.keyCount ?? 0;
-        const concurrency =
-          healthyMistral >= 4 || atlasData.hasGeminiFallback ? 2 : 1;
+        const workerCount = Math.min(
+          chunks.length || 1,
+          healthyMistral >= 3 ? 4 : 3
+        );
 
-        for (let i = 0; i < pendingSectors.length; i += concurrency) {
-          if (runTokenRef.current !== token || pausedRef.current) {
-            if (pausedRef.current && runTokenRef.current === token) {
-              setPhase('paused');
-            }
-            return;
+        let nextChunkIdx = 0;
+        let firstWorkerError: Error | null = null;
+
+        const runSingleSectorFallback = async (
+          sector: AtlasSectorMeta
+        ): Promise<SectorFilterResult> => {
+          const json = await fetchJsonWithRetry<{
+            result?: SectorFilterResult;
+          }>(
+            '/api/step2/filter-sector',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                language,
+                sectorIndex: sector.index,
+                channi: workingChanni,
+              }),
+            },
+            controller.signal,
+            { maxAttempts: 5, timeoutMs: 24_000 }
+          );
+          if (!json.result) {
+            throw new Error(`Failed while checking sector #${sector.index}.`);
           }
+          return json.result;
+        };
 
-          const batch = pendingSectors.slice(i, i + concurrency);
-          const lead = batch[0];
-          setActiveSectorLabel(`${lead.index} / ${sectors.length} · ${lead.title}`);
-          setActiveSectorTitle(lead.title);
+        const worker = async () => {
+          while (!firstWorkerError) {
+            if (runTokenRef.current !== token || pausedRef.current) {
+              return;
+            }
+            const chunkIndex = nextChunkIdx;
+            if (chunkIndex >= chunks.length) {
+              return;
+            }
+            nextChunkIdx += 1;
 
-          const batchResults = await Promise.all(
-            batch.map(async (sector) => {
+            const chunk = chunks[chunkIndex];
+            const lead = chunk[0];
+            setActiveSectorLabel(
+              `${lead.index} / ${sectors.length} · ${lead.title}`
+            );
+            setActiveSectorTitle(lead.title);
+
+            try {
               const json = await fetchJsonWithRetry<{
-                result?: SectorFilterResult;
+                results?: SectorFilterResult[];
               }>(
-                '/api/step2/filter-sector',
+                '/api/step2/filter-sectors',
                 {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
                     language,
-                    sectorIndex: sector.index,
+                    sectorIndices: chunk.map((s) => s.index),
                     channi: workingChanni,
                   }),
                 },
-                controller.signal
+                controller.signal,
+                { maxAttempts: 4, timeoutMs: 24_000 }
               );
-              if (!json.result) {
-                throw new Error(
-                  `Failed while checking sector #${sector.index}.`
-                );
+
+              if (runTokenRef.current !== token) return;
+
+              const returned = Array.isArray(json.results) ? json.results : [];
+              commitResults(returned);
+
+              // Guarantee zero skipping: if model omitted any sector in the batch, fetch it immediately via single-sector fallback
+              const returnedSet = new Set(returned.map((r) => r.sectorIndex));
+              const missing = chunk.filter((s) => !returnedSet.has(s.index));
+              for (const missingSector of missing) {
+                if (runTokenRef.current !== token || pausedRef.current) return;
+                const single = await runSingleSectorFallback(missingSector);
+                commitResults([single]);
               }
-              return json.result;
-            })
-          );
-
-          if (runTokenRef.current !== token) return;
-
-          for (const result of batchResults) {
-            completedMap.set(result.sectorIndex, result);
+            } catch (batchErr) {
+              if (
+                batchErr instanceof Error &&
+                batchErr.name === 'AbortError'
+              ) {
+                return;
+              }
+              // Resilient fallback: split the failed batch into individual sector calls before giving up
+              try {
+                for (const sector of chunk) {
+                  if (runTokenRef.current !== token || pausedRef.current) {
+                    return;
+                  }
+                  if (completedMap.has(sector.index)) continue;
+                  const single = await runSingleSectorFallback(sector);
+                  commitResults([single]);
+                }
+              } catch (singleErr) {
+                if (
+                  singleErr instanceof Error &&
+                  singleErr.name === 'AbortError'
+                ) {
+                  return;
+                }
+                firstWorkerError =
+                  singleErr instanceof Error
+                    ? singleErr
+                    : new Error('Temporary issue while scanning sectors.');
+                controller.abort();
+                return;
+              }
+            }
           }
+        };
 
-          workingResults = Array.from(completedMap.values()).sort(
-            (a, b) => a.sectorIndex - b.sectorIndex
-          );
-          setSectorResults(workingResults);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+        if (firstWorkerError) {
+          throw firstWorkerError;
         }
 
         if (runTokenRef.current !== token || pausedRef.current) {
@@ -712,96 +824,103 @@ export function StepTwoView({
     URL.revokeObjectURL(url);
   };
 
-  // Ultra-minimal blank canvas while Step 2 is working — less is more
+  // Ultra-minimal blank canvas while Step 2 is working — never clips the tap on shorter viewports
   if (revealStage !== 'revealed') {
     return (
-      <main className="min-h-screen w-full bg-[#ffffff] text-[#1d1d1f] flex flex-col items-center justify-center px-4 py-8 overflow-hidden">
-        <TapBucketStage
-          phase={phase}
-          revealStage={revealStage}
-          activeSectorTitle={activeSectorTitle}
-          sectorEvents={sectorEvents}
-          checkedCount={sectorResults.length}
-          totalSectors={totalSectors}
-        />
+      <main className="min-h-screen w-full bg-[#ffffff] text-[#1d1d1f] flex flex-col items-center px-4 py-4 sm:py-6 overflow-x-hidden">
+        <div className="my-auto w-full flex flex-col items-center">
+          <TapBucketStage
+            phase={phase}
+            revealStage={revealStage}
+            activeSectorTitle={activeSectorTitle}
+            sectorEvents={sectorEvents}
+            checkedCount={sectorResults.length}
+            totalSectors={totalSectors}
+          />
 
-        {/* Single whisper-quiet status/control line only */}
-        {revealStage === 'working' && phase !== 'error' && (
-          <div className="mt-2 flex items-center justify-center gap-3 text-[13px] tabular-nums text-[#8e8e93]">
-            {phase === 'scanning' ? (
-              <span>
-                {sectorResults.length} / {totalSectors}
-              </span>
-            ) : phase === 'paused' ? (
-              <span>
-                {sectorResults.length} / {totalSectors}
-              </span>
-            ) : (
-              <span className="mmb-shimmer-text">
-                {phase === 'exit_gate' ? 'Verifying…' : 'Preparing…'}
-              </span>
-            )}
+          {/* Single whisper-quiet status/control line only */}
+          {revealStage === 'working' && phase !== 'error' && (
+            <div className="mt-2 flex items-center justify-center gap-3 text-[13px] tabular-nums text-[#8e8e93]">
+              {phase === 'scanning' ? (
+                <span>
+                  {sectorResults.length} / {totalSectors}
+                </span>
+              ) : phase === 'paused' ? (
+                <span>
+                  {sectorResults.length} / {totalSectors}
+                </span>
+              ) : (
+                <span className="mmb-shimmer-text">
+                  {phase === 'exit_gate' ? 'Verifying…' : 'Preparing…'}
+                </span>
+              )}
 
-            {isRunning && (
-              <>
-                <span aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  onClick={handlePause}
-                  className="text-[#8e8e93] hover:text-[#1d1d1f] transition-colors cursor-pointer"
-                >
-                  {copy.pauseLabel}
-                </button>
-              </>
-            )}
+              {isRunning && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={handlePause}
+                    className="text-[#8e8e93] hover:text-[#1d1d1f] transition-colors cursor-pointer"
+                  >
+                    {copy.pauseLabel}
+                  </button>
+                </>
+              )}
 
-            {phase === 'paused' && (
-              <>
-                <span aria-hidden="true">·</span>
+              {phase === 'paused' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={handleResume}
+                    className="text-[#0066cc] hover:underline cursor-pointer"
+                  >
+                    {copy.resumeLabel}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Quiet minimal error recovery only if something stops */}
+          {revealStage === 'working' && phase === 'error' && errorMessage && (
+            <div
+              role="alert"
+              className="mt-3 w-full max-w-[440px] flex flex-col items-center text-center gap-3 px-4"
+            >
+              {sectorResults.length > 0 && (
+                <p className="text-[12px] tabular-nums text-[#8e8e93]">
+                  {sectorResults.length} / {totalSectors}
+                </p>
+              )}
+              <p className="w-full break-words text-[14px] leading-[1.45] text-[#7a7a7a]">
+                {errorMessage}
+              </p>
+              <div className="flex items-center gap-4">
+                {!hasAnyAnswers && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (abortRef.current) abortRef.current.abort();
+                      onEditStep1();
+                    }}
+                    className="text-[14px] text-[#0066cc] hover:underline cursor-pointer"
+                  >
+                    {copy.backToStep1}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleResume}
-                  className="text-[#0066cc] hover:underline cursor-pointer"
+                  className="inline-flex items-center justify-center rounded-full bg-[#0066cc] text-[#ffffff] px-6 py-2.5 min-h-[42px] text-[14px] whitespace-nowrap cursor-pointer transition-transform duration-150 active:scale-[0.95] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
                 >
-                  {copy.resumeLabel}
+                  {copy.retryLabel}
                 </button>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* Quiet minimal error recovery only if something stops */}
-        {revealStage === 'working' && phase === 'error' && errorMessage && (
-          <div
-            role="alert"
-            className="mt-4 w-full max-w-[460px] flex flex-col items-center text-center gap-4 px-4"
-          >
-            <p className="w-full break-words text-[14px] leading-[1.5] text-[#7a7a7a]">
-              {errorMessage}
-            </p>
-            <div className="flex items-center gap-4">
-              {!hasAnyAnswers && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (abortRef.current) abortRef.current.abort();
-                    onEditStep1();
-                  }}
-                  className="text-[14px] text-[#0066cc] hover:underline cursor-pointer"
-                >
-                  {copy.backToStep1}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handleResume}
-                className="inline-flex items-center justify-center rounded-full bg-[#0066cc] text-[#ffffff] px-6 py-2.5 min-h-[42px] text-[14px] whitespace-nowrap cursor-pointer transition-transform duration-150 active:scale-[0.95] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
-              >
-                {copy.retryLabel}
-              </button>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </main>
     );
   }

@@ -8,6 +8,18 @@ Available in **English**, **Hindi (हिंदी)**, and **Hinglish**.
 
 ---
 
+## Preview
+
+### Landing
+![Mind My Business — Landing](./docs/previews/landing.png)
+
+### Live Sector Filtering (Tap & Bucket)
+| Filtering in progress | Filled bucket ready for review |
+| :---: | :---: |
+| ![Filtering sectors through the tap](./docs/previews/step2-filtering.png) | ![Filled bucket ready for playable arenas](./docs/previews/step2-filled.png) |
+
+---
+
 ## How It Works
 
 ### Step 1 — Know Your Real Starting Point
