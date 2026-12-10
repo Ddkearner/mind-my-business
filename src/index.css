@@ -1,0 +1,144 @@
+@import "tailwindcss";
+
+@theme {
+  --color-action-blue: #0066cc;
+  --color-focus-blue: #0071e3;
+  --color-ink: #1d1d1f;
+  --color-ink-muted-80: #333333;
+  --color-ink-muted-48: #7a7a7a;
+  --color-canvas: #ffffff;
+  --color-parchment: #f5f5f7;
+  --color-pearl: #fafafc;
+  --color-hairline: #e0e0e0;
+  --color-divider-soft: #f0f0f0;
+
+  --font-display: "SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", "Noto Sans Devanagari", sans-serif;
+  --font-sans: "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", "Noto Sans Devanagari", sans-serif;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: var(--color-ink);
+    background-color: var(--color-canvas);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+@keyframes mmb-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.mmb-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    #7a7a7a 0%,
+    #7a7a7a 35%,
+    #1d1d1f 50%,
+    #7a7a7a 65%,
+    #7a7a7a 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: mmb-shimmer 2.4s linear infinite;
+}
+
+@keyframes mmb-tap-shimmer {
+  0% {
+    background-position: 220% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+@keyframes mmb-water-flow {
+  0% {
+    background-position: 0 0;
+  }
+  100% {
+    background-position: 0 120px;
+  }
+}
+
+@keyframes mmb-bucket-pulse {
+  0%,
+  100% {
+    filter: brightness(1) contrast(1);
+  }
+  50% {
+    filter: brightness(1.09) contrast(1.06);
+  }
+}
+
+@keyframes mmb-ripple {
+  0% {
+    transform: scale(0.55);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1.35);
+    opacity: 0;
+  }
+}
+
+.mmb-tap-shimmer-overlay {
+  background: linear-gradient(
+    112deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.85) 45%,
+    rgba(225, 232, 240, 0.92) 50%,
+    rgba(255, 255, 255, 0.85) 55%,
+    transparent 80%
+  );
+  background-size: 240% 100%;
+  animation: mmb-tap-shimmer 1.9s ease-in-out infinite;
+}
+
+.mmb-water-stream {
+  background-image: repeating-linear-gradient(
+    180deg,
+    rgba(0, 113, 227, 0.22) 0px,
+    rgba(56, 163, 255, 0.62) 26px,
+    rgba(255, 255, 255, 0.82) 48px,
+    rgba(0, 102, 204, 0.5) 76px,
+    rgba(0, 113, 227, 0.22) 120px
+  );
+  background-size: 100% 120px;
+  animation: mmb-water-flow 0.68s linear infinite;
+}
+
+.mmb-bucket-shimmer {
+  animation: mmb-bucket-pulse 1.8s ease-in-out infinite;
+}
+
+.mmb-rim-ripple {
+  animation: mmb-ripple 1.25s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mmb-shimmer-text {
+    animation: none;
+    background: none;
+    color: #333333;
+  }
+  .mmb-tap-shimmer-overlay,
+  .mmb-water-stream,
+  .mmb-bucket-shimmer,
+  .mmb-rim-ripple {
+    animation: none;
+  }
+}
